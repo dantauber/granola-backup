@@ -259,12 +259,20 @@ def parse_meetings(text):
         m["sections"] = [(tag, html.unescape(body).strip())
                          for tag, body in SECTION_RE.findall(inner)]
         m["raw"] = f"<meeting {attrs}>{inner}</meeting>"
+        # Granola renamed this attribute from "date" to "meeting_at".
+        m["date"] = m.get("meeting_at") or m.get("date", "")
         meetings.append(m)
     return meetings
 
 
 def parse_date(s):
-    # e.g. "Sep 9, 2026 3:46 PM PDT" (the time zone is dropped)
+    """Parse a meeting date, keeping the local time Granola gives and dropping the zone."""
+    # Current format, e.g. "2026-09-09T15:46:00-07:00"
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        pass
+    # Older format, e.g. "Sep 9, 2026 3:46 PM PDT"
     try:
         return datetime.strptime(" ".join(s.split()[:5]), "%b %d, %Y %I:%M %p")
     except ValueError:
@@ -292,7 +300,8 @@ def details_paragraphs(doc, m):
                        (value, {"link": link} if link else {})], style="Details")
 
     if m.get("date"):
-        row("Date", m["date"])
+        when = parse_date(m["date"])
+        row("Date", f"{when:%b} {when.day}, {when.year} {when:%I:%M %p}" if when else m["date"])
     people = participants(m)
     if people:
         row("Participants", "; ".join(people))
@@ -340,6 +349,28 @@ def choose_path(dest, m, state):
     if rel in taken:
         rel = str((folder / f"{name} ({m['id'][:8]}).docx").relative_to(dest))
     return rel
+
+
+def adopt_changed_id(dest, m, state, current_ids):
+    """If Granola gave a known meeting a new ID, move its record and raw file to that ID.
+
+    Both creation time and title must match, and the old ID must be gone from Granola.
+    Otherwise the meeting is saved separately: a duplicate is better than
+    overwriting the backup of a different meeting.
+    """
+    if m["id"] in state["meetings"] or not m.get("created_at"):
+        return
+    matches = [k for k, v in state["meetings"].items()
+               if k not in current_ids and v.get("created_at") == m["created_at"]
+               and v["title"] == m.get("title", "")]
+    if len(matches) != 1:
+        return
+    old_id = matches[0]
+    state["meetings"][m["id"]] = state["meetings"].pop(old_id)
+    old_raw = dest / "_raw" / f"{old_id}.xml"
+    if old_raw.exists():
+        old_raw.replace(dest / "_raw" / f"{m['id']}.xml")
+    log(f"Granola changed a meeting's ID: {old_id} is now {m['id']}")
 
 
 def write_if_changed(path, content):
@@ -395,7 +426,9 @@ def backup(dest):
     client = MCPClient(get_access_token())
     client.initialize()
 
-    listing = list_all_meetings(client)
+    # "evt_" IDs are calendar events with no notes yet. Once the meeting is
+    # recorded, Granola lists it under a different ID.
+    listing = [m for m in list_all_meetings(client) if not m["id"].startswith("evt_")]
     log(f"Granola returned {len(listing)} meetings")
 
     details = []
@@ -404,7 +437,8 @@ def backup(dest):
         details += parse_meetings(client.call_tool("get_meetings", {"meeting_ids": ids[i:i + 10]}))
 
     transcripts_available = True
-    new = updated = 0
+    new = updated = undated = 0
+    current_ids = set(ids) | {m["id"] for m in details}
     for m in details:
         transcript = None
         if transcripts_available:
@@ -417,8 +451,13 @@ def backup(dest):
                 else:
                     log(f"Could not get transcript for {m['id']}: {e}")
 
-        rel = choose_path(dest, m, state)
+        adopt_changed_id(dest, m, state, current_ids)
         old = state["meetings"].get(m["id"])
+        if not parse_date(m["date"]):
+            undated += 1
+            if old:
+                m["date"] = old["date"]  # don't lose a date we already have
+        rel = choose_path(dest, m, state)
         if old and not old["path"].endswith(".docx"):
             old = None  # saved by an older version of this script (Markdown)
         if (old and old["path"] != rel and (dest / old["path"]).exists()
@@ -445,9 +484,13 @@ def backup(dest):
             "path": rel,
             "title": m.get("title", ""),
             "date": m.get("date", ""),
+            "created_at": m.get("created_at", ""),
             "last_seen": datetime.now().isoformat(timespec="seconds"),
         }
 
+    if undated:
+        log(f"Warning: no readable date for {undated} meetings; "
+            "Granola's data format may have changed")
     state["last_run"] = datetime.now().isoformat(timespec="seconds")
     save_state(state)
     log(f"Done: {new} new, {updated} updated, {len(details) - new - updated} unchanged. "
