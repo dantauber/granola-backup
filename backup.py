@@ -16,8 +16,10 @@ is overwritten; OneDrive's version history keeps the earlier copies.
 
 import argparse
 import html
+import http.client
 import json
 import re
+import ssl
 import subprocess
 import sys
 import time
@@ -50,8 +52,17 @@ def log(msg):
 # ---------------------------------------------------------------------------
 # HTTP helpers
 
+# Seconds to wait before each retry after a network error.
+NETWORK_RETRY_WAITS = (5, 15, 45, 120)
+
+
 def http_json(url, data=None, form=None, headers=None):
-    """POST JSON or form data (or GET when neither) and return (status, headers, body)."""
+    """POST JSON or form data (or GET when neither) and return (status, headers, body).
+
+    Timeouts, dropped connections and failed DNS lookups are retried. That can
+    send a request twice, which is safe here: the script only reads from Granola.
+    HTTP error statuses are returned to the caller, not retried.
+    """
     headers = dict(headers or {})
     body = None
     if data is not None:
@@ -61,11 +72,20 @@ def http_json(url, data=None, form=None, headers=None):
         body = urllib.parse.urlencode(form).encode()
         headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
     req = urllib.request.Request(url, data=body, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            return resp.status, resp.headers, resp.read().decode()
-    except urllib.error.HTTPError as e:
-        return e.code, e.headers, e.read().decode(errors="replace")
+    for wait in (*NETWORK_RETRY_WAITS, None):
+        try:
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    return resp.status, resp.headers, resp.read().decode()
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers, e.read().decode(errors="replace")
+        except (OSError, http.client.HTTPException) as e:
+            # OSError covers URLError, timeouts and connection resets.
+            bad_cert = isinstance(getattr(e, "reason", e), ssl.SSLCertVerificationError)
+            if wait is None or bad_cert:
+                raise
+            log(f"Network error ({e!r}); retrying in {wait}s")
+            time.sleep(wait)
 
 
 # ---------------------------------------------------------------------------
