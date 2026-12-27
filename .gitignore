@@ -1,0 +1,28 @@
+# Private data: meeting titles, dates and run logs
+state.json
+state.tmp
+logs/
+*.log
+
+# Backup output, if --dest points inside this folder
+_raw/
+*.docx
+*.docx.tmp
+
+# Local secrets (none used today; the token is in the macOS Keychain)
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# macOS and editors
+.DS_Store
+.vscode/
+.idea/
+
+# Compiled app
+*.app/
