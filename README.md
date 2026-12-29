@@ -39,13 +39,15 @@ Granola Backup/
 ├── 2026/
 │   └── 09/
 │       ├── 2026-09-09 1546 Weekly planning.docx
-│       └── 2026-09-09 1546 Weekly planning (transcript).docx
+│       ├── 2026-09-09 1546 Weekly planning (transcript).docx
+│       └── 2026-09-09 1546 Weekly planning (photo 1).jpg
 └── _raw/
     └── <meeting id>.xml
 ```
 
 - **Notes:** one Word document per meeting, with the date, participants and a link back to Granola.
-- **Transcripts:** a separate document, if your Granola plan makes transcripts available. Otherwise they are skipped.
+- **Transcripts:** the full transcript in a separate document, if your Granola plan makes transcripts available. Otherwise they are skipped.
+- **Photos:** photos and screenshots attached to a meeting, saved beside its notes.
 - **Raw data:** the text Granola returned for each meeting, in `_raw/`.
 
 Only meetings that Granola returns for your account and plan are backed up.

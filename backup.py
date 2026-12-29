@@ -9,12 +9,14 @@ Usage:
     python3 backup.py             # back up all notes Granola will return
     python3 backup.py --dest DIR  # write somewhere other than the default
 
-Each meeting is saved as a Word document, plus Granola's raw data in _raw/.
+Each meeting is saved as a Word document, with its full transcript and any
+attached photos beside it, plus Granola's raw data in _raw/.
 Notes are never deleted from the backup. If a note changes in Granola, its file
 is overwritten; OneDrive's version history keeps the earlier copies.
 """
 
 import argparse
+import base64
 import html
 import http.client
 import json
@@ -251,12 +253,18 @@ class MCPClient:
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def call_tool(self, name, arguments, retries=4):
+        """Call a tool and return its text."""
+        content = self.call_tool_content(name, arguments, retries)
+        return "\n".join(c.get("text", "") for c in content if c.get("type") == "text")
+
+    def call_tool_content(self, name, arguments, retries=4):
+        """Call a tool and return its content blocks (text and images)."""
         for attempt in range(retries + 1):
             result = self.request("tools/call", {"name": name, "arguments": arguments})
-            text = "\n".join(c.get("text", "") for c in result.get("content", [])
-                             if c.get("type") == "text")
+            content = result.get("content", [])
             if not result.get("isError"):
-                return text
+                return content
+            text = "\n".join(c.get("text", "") for c in content if c.get("type") == "text")
             if "rate limit" not in text.lower() or attempt == retries:
                 raise ToolError(text)
             wait = 30 * 2 ** attempt
@@ -354,6 +362,89 @@ def render_transcript_docx(m, transcript):
     return doc.to_bytes()
 
 
+def get_transcript(client, meeting_id):
+    """Return a meeting's whole transcript as plain text, or None if it has none.
+
+    Granola sends long transcripts in pages. If any page can't be read this raises
+    ToolError, so a partial transcript never replaces a complete one.
+    """
+    parts, offset = [], 0
+    while True:
+        args = {"meeting_id": meeting_id}
+        if offset:
+            args["offset"] = offset
+        text = client.call_tool("get_meeting_transcript", args)
+        try:
+            page = json.loads(text)
+        except ValueError:
+            page = None
+        if not isinstance(page, dict) or "transcript" not in page:
+            raise ToolError(f"unexpected transcript format: {text[:200]}")
+        if page["transcript"] is None and not parts:
+            return None
+        parts.append(page["transcript"] or "")
+        if not page.get("truncated"):
+            break
+        next_offset = page.get("next_offset")
+        if not isinstance(next_offset, int) or next_offset <= offset:
+            raise ToolError("transcript is cut off and Granola gave no next page")
+        offset = next_offset
+    transcript = "".join(parts)
+    total = page.get("total_chars")
+    if isinstance(total, int) and len(transcript) < total * 0.99:
+        raise ToolError(f"transcript is incomplete ({len(transcript)} of {total} characters)")
+    return transcript
+
+
+ATTACHMENT_RE = re.compile(r"<attachment\s([^>]*?)/?>")
+IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
+               "image/gif": ".gif", "image/heic": ".heic"}
+
+
+def photo_files(dest, rel):
+    """Photos already saved for a meeting, as {number: path}."""
+    stem = Path(rel).stem
+    pattern = re.compile(re.escape(stem) + r" \(photo (\d+)\)\.\w+")
+    folder = (dest / rel).parent
+    found = {}
+    if folder.exists():
+        for path in folder.iterdir():
+            match = pattern.fullmatch(path.name)
+            if match:
+                found[int(match.group(1))] = path
+    return found
+
+
+def save_photos(client, dest, m, rel):
+    """Save a meeting's photos and screenshots beside its notes. Returns how many were new."""
+    ids = []
+    for attrs in ATTACHMENT_RE.findall(m["raw"]):
+        a = dict(ATTR_RE.findall(attrs))
+        if a.get("id") and a.get("type") != "link":
+            ids.append(a["id"])
+    have = photo_files(dest, rel)
+    saved = 0
+    for number, attachment_id in enumerate(ids, 1):
+        if number in have:
+            continue
+        try:
+            content = client.call_tool_content("get_meeting_attachment", {
+                "meeting_id": m["id"], "attachment_id": attachment_id})
+        except (ToolError, RuntimeError) as e:
+            log(f"Could not get photo {number} for {m['id']}: {e}")
+            continue
+        image = next((c for c in content if c.get("type") == "image" and c.get("data")), None)
+        if not image:
+            log(f"Could not get photo {number} for {m['id']}: no image returned")
+            continue
+        ext = IMAGE_TYPES.get(image.get("mimeType"), ".img")
+        path = dest / rel
+        write_if_changed(path.with_name(f"{path.stem} (photo {number}){ext}"),
+                         base64.b64decode(image["data"]))
+        saved += 1
+    return saved
+
+
 def transcript_path(rel):
     return rel[:-len(".docx")] + " (transcript).docx"
 
@@ -439,6 +530,26 @@ def list_all_meetings(client):
         args["cursor"] = html.unescape(attrs["next_cursor"])
 
 
+def list_duplicate_ids(client):
+    """IDs of extra recordings of the same event, which the main list leaves out."""
+    args = {"from_date": HISTORY_START, "to_date": datetime.now().strftime("%Y-%m-%d"),
+            "limit": 100, "max_participants": 0}
+    found = []
+    try:
+        while True:
+            text = client.call_tool("search_meetings", args)
+            for ids in re.findall(r'\bother_ids="([^"]*)"', text):
+                found += re.findall(r"[\w-]+", ids)
+            page = PAGINATION_RE.search(text)
+            attrs = dict(ATTR_RE.findall(page.group(1))) if page else {}
+            if attrs.get("has_more") != "true" or not attrs.get("next_cursor"):
+                break
+            args["cursor"] = html.unescape(attrs["next_cursor"])
+    except (ToolError, RuntimeError) as e:
+        log(f"Could not check for duplicate recordings: {e}")
+    return found
+
+
 def backup(dest):
     dest.mkdir(parents=True, exist_ok=True)
     state = load_state()
@@ -453,17 +564,27 @@ def backup(dest):
 
     details = []
     ids = [m["id"] for m in listing]
+    extra = [i for i in dict.fromkeys(list_duplicate_ids(client)) if i not in ids]
+    if extra:
+        log(f"Also backing up {len(extra)} duplicate recordings")
+        ids += extra
     for i in range(0, len(ids), 10):
         details += parse_meetings(client.call_tool("get_meetings", {"meeting_ids": ids[i:i + 10]}))
+    # Granola leaves meetings out of a batch that is too large; ask for those singly.
+    for i in set(ids) - {m["id"] for m in details}:
+        single = parse_meetings(client.call_tool("get_meetings", {"meeting_ids": [i]}))
+        details += single
+        if not single:
+            log(f"Warning: could not get notes for {i}")
 
     transcripts_available = True
-    new = updated = undated = 0
+    new = updated = undated = photos = 0
     current_ids = set(ids) | {m["id"] for m in details}
     for m in details:
         transcript = None
         if transcripts_available:
             try:
-                transcript = client.call_tool("get_meeting_transcript", {"meeting_id": m["id"]})
+                transcript = get_transcript(client, m["id"])
             except ToolError as e:
                 if "paid" in str(e).lower():
                     log("Transcripts aren't available on this Granola plan; skipping them")
@@ -483,17 +604,22 @@ def backup(dest):
         if (old and old["path"] != rel and (dest / old["path"]).exists()
                 and not (dest / rel).exists()):
             # Title or date changed in Granola: move the existing files.
+            old_photos = photo_files(dest, old["path"])
             (dest / rel).parent.mkdir(parents=True, exist_ok=True)
             (dest / old["path"]).replace(dest / rel)
             old_tx = dest / transcript_path(old["path"])
             if old_tx.exists():
                 old_tx.replace(dest / transcript_path(rel))
+            for number, path in old_photos.items():
+                new_name = f"{Path(rel).stem} (photo {number}){path.suffix}"
+                path.replace((dest / rel).with_name(new_name))
 
         changed = write_if_changed(dest / rel, render_notes_docx(m))
         changed |= write_if_changed(dest / "_raw" / f"{m['id']}.xml", m["raw"] + "\n")
         if transcript and transcript.strip():
             changed |= write_if_changed(dest / transcript_path(rel),
                                         render_transcript_docx(m, transcript))
+        photos += save_photos(client, dest, m, rel)
 
         if changed:
             if old:
@@ -511,6 +637,8 @@ def backup(dest):
     if undated:
         log(f"Warning: no readable date for {undated} meetings; "
             "Granola's data format may have changed")
+    if photos:
+        log(f"Saved {photos} photos")
     state["last_run"] = datetime.now().isoformat(timespec="seconds")
     save_state(state)
     log(f"Done: {new} new, {updated} updated, {len(details) - new - updated} unchanged. "
