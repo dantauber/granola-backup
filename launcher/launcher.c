@@ -15,7 +15,11 @@
 #include <sys/wait.h>
 
 #define PYTHON "/usr/bin/python3"
-#define SCRIPT "/Users/dtauber/granola-backup/backup.py"
+
+/* Full path to backup.py, set by build.sh. */
+#ifndef SCRIPT
+#error "SCRIPT is not set; build with launcher/build.sh"
+#endif
 
 extern char **environ;
 
