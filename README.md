@@ -70,15 +70,16 @@ security delete-generic-password -s granola-backup -a oauth
 
 `launcher/` builds a small background app that runs `backup.py`. macOS can then give Full Disk Access to that app alone, rather than to Python as a whole.
 
-1. In `launcher/launcher.c`, change `SCRIPT` to the full path of your copy of `backup.py`.
-2. Build the app, which needs Apple's Command Line Tools (`xcode-select --install`):
+1. Build the app, which needs Apple's Command Line Tools (`xcode-select --install`):
 
    ```sh
    ./launcher/build.sh
    ```
 
-3. In System Settings > Privacy & Security > Full Disk Access, add `~/Applications/Granola Backup.app`.
-4. Create a LaunchAgent in `~/Library/LaunchAgents/` that runs this file at the time you want:
+   The app runs the `backup.py` in this folder. If you move the folder, build the app again.
+
+2. In System Settings > Privacy & Security > Full Disk Access, add `~/Applications/Granola Backup.app`.
+3. Create a LaunchAgent in `~/Library/LaunchAgents/` that runs this file at the time you want:
 
    ```
    ~/Applications/Granola Backup.app/Contents/MacOS/granola-backup
